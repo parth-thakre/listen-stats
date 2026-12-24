@@ -180,9 +180,11 @@ def enrich_library_itunes(library, *, public, index_path, max_lookups, remote_on
         entry = cache.get(key)
         if not isinstance(entry, dict):
             # Reuse verified hits from older cache keys, but re-check misses with improved cleaning.
+            # A blank artist name leaves no credited artists.
+            first_artist = norm(wanted_artists[0] if wanted_artists else '')
             for legacy_key in (
-                f"v2:{kind}:{norm(clean)}|{norm(wanted_artists[0])}",
-                f"{kind}:{norm(clean)}|{norm(wanted_artists[0])}",
+                f"v2:{kind}:{norm(clean)}|{first_artist}",
+                f"{kind}:{norm(clean)}|{first_artist}",
             ):
                 legacy = cache.get(legacy_key)
                 if isinstance(legacy, dict) and (legacy.get("url") or legacy.get("cover")):
