@@ -80,7 +80,6 @@ section{margin-top:38px}
 .hero-bg{position:absolute;inset:-40px;background-size:cover;background-position:center;filter:blur(52px) saturate(1.45);opacity:.17;pointer-events:none;mask-image:linear-gradient(180deg,#000 0%,transparent 92%)}
 .hero{position:relative;display:flex;gap:28px;align-items:flex-end}
 .hero .art{width:190px;height:190px;font-size:68px;border-radius:10px;box-shadow:0 22px 48px -20px #000c}
-.hero .art.face{border-radius:50%}
 .hero .kind{color:var(--ink2);font-weight:500;font-size:14px}
 .hero h1{font-size:clamp(32px,5vw,60px);font-weight:800;letter-spacing:-.035em;line-height:1.02;margin:6px 0 10px;overflow-wrap:anywhere}
 .hero .by{font-size:16px;color:var(--ink2)}
