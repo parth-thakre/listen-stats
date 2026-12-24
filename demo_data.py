@@ -1,9 +1,5 @@
-#!/usr/bin/env python3
 """Generate a deterministic, synthetic, initials-only window.LIBRARY fixture for demos and CI."""
-import json
-from pathlib import Path
 import random
-
 
 CATALOG = [
     ("Neon Harbor", "United Kingdom", "indie pop", 2023, "Glass Tides", [
@@ -39,32 +35,26 @@ CATALOG = [
 ]
 
 
-def build_demo_library(seed=42):
-    rng = random.Random(seed)
+def build_demo_library():
+    rng = random.Random(42)
     artists = []
     albums = []
     tracks = []
-    genres = []
-    genre_ix = {}
 
-    for idx, (artist, country, genre, year, album, song_list) in enumerate(CATALOG):
+    # One album and one genre per artist, so all three share an index.
+    for idx, (artist, country, _, year, album, song_list) in enumerate(CATALOG):
         artists.append([artist, None, country])
-        al_idx = len(albums)
         albums.append([album, [idx], None])
-        g = genre_ix.setdefault(genre, len(genres))
-        if g == len(genres):
-            genres.append(genre)
         for s_idx, (title, ms) in enumerate(song_list):
             credit = [idx]
             # Add a few realistic duets/collaborations.
             if s_idx == 0 and idx in (1, 5, 6):
-                partner = (idx + 1) % len(CATALOG)
-                credit.append(partner)
+                credit.append(idx + 1)
             line = ", ".join(CATALOG[c][0] for c in credit)
-            tracks.append([title, line, credit, None, ms, year, [g]])
+            tracks.append([title, line, credit, None, ms, year, [idx]])
 
     # Weight earlier artists/tracks higher for a realistic Zipf-like listening curve.
-    weights = [max(1, len(tracks) - i) ** 1.35 for i in range(len(tracks))]
+    weights = [(len(tracks) - i) ** 1.35 for i in range(len(tracks))]
     base_ts = 1767225600  # 2026-01-01T00:00:00Z
     listens = []
     for day_offset in range(180):
@@ -79,8 +69,7 @@ def build_demo_library(seed=42):
             for _ in range(rng.randint(2, 6)):
                 t_idx = rng.choices(range(len(tracks)), weights=weights, k=1)[0]
                 sec = round(tracks[t_idx][4] / 1000)
-                al_idx = next(i for i, a in enumerate(albums) if tracks[t_idx][2][0] in a[1])
-                listens.append([ts, t_idx, al_idx, sec])
+                listens.append([ts, t_idx, tracks[t_idx][2][0], sec])
                 ts += sec + rng.randint(2, 20)
     listens.sort(key=lambda r: r[0])
 
@@ -93,25 +82,10 @@ def build_demo_library(seed=42):
         "artists": artists,
         "albums": albums,
         "tracks": tracks,
-        "genres": genres,
+        "genres": [genre for _, _, genre, *_ in CATALOG],
         "listens": listens,
         "portraits": {},
         "portrait_credits": [],
         "similar_users": [],
         "sources": {"listenbrainz": len(listens), "lastfm": 0, "double_submissions_dropped": 0},
     }
-
-
-def main():
-    out = Path(__file__).resolve().parent / "site" / "library.js"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    lib = build_demo_library()
-    out.write_text(
-        "window.LIBRARY = " + json.dumps(lib, ensure_ascii=False, separators=(",", ":")) + ";\n",
-        encoding="utf-8",
-    )
-    print(f"Wrote synthetic demo library: {len(lib['listens'])} listens -> {out}")
-
-
-if __name__ == "__main__":
-    main()

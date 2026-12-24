@@ -1,10 +1,9 @@
-#!/usr/bin/env python3
-"""Read matching music tags and copy thumbnails, never music, into the gallery.
+"""Read matching music tags and copy thumbnails, never music, into the site.
 
 Only files shortlisted by exact normalized filename, album or artist are probed.
 The private mtime/size index avoids repeat probes and retains extracted artwork
-when an SMB root is temporarily offline. No source paths enter listen metadata
-or the returned report. Remote CAA remains the fallback for unmatched listens.
+when an SMB root is temporarily offline. No source paths enter listen metadata.
+Remote CAA remains the fallback for unmatched listens.
 """
 import hashlib
 import json
@@ -15,10 +14,10 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-DEFAULT_ROOTS = tuple(Path(p) for p in os.environ.get('LB_LIBRARY_ROOTS', '').split(os.pathsep) if p)
-ASSET_DIR = ROOT / 'site/assets/library'
-INDEX_PATH = ROOT / '.state/library-art-index.json'
+from state_cache import load_state, save_state
+
+ASSET_DIR = Path(__file__).resolve().parent / 'site/assets/library'
+MATCH_RANK = {'release_mbid': 0, 'exact_track_artist_album': 1, 'recording_mbid': 2}
 AUDIO_EXTENSIONS = {'.mp3', '.flac', '.m4a', '.ogg', '.opus', '.wav', '.aiff', '.ape', '.wv'}
 COVER_PATTERN = re.compile(r'assets/library/[0-9a-f]{64}\.jpg\Z')
 MBID_PATTERN = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I)
@@ -54,7 +53,7 @@ def valid_thumbnail(path):
 def trusted_local_cover(listen, asset_dir=ASSET_DIR):
     value = listen.get('_local_cover')
     if isinstance(value, str) and COVER_PATTERN.fullmatch(value):
-        if valid_thumbnail(Path(asset_dir) / value.rsplit('/', 1)[1]):
+        if valid_thumbnail(asset_dir / value.rsplit('/', 1)[1]):
             return value
     return None
 
@@ -71,10 +70,6 @@ def identity(listen):
     for key in ('release_mbid', 'release_group_mbid'):
         result[key] = info.get(key) or ''
     return result
-
-
-def public_identity(item):
-    return {k: item[k] for k in ('track', 'artist', 'album', 'recording_mbid', 'release_mbid')}
 
 
 def _ids(value):
@@ -182,7 +177,6 @@ def _enumerate(roots, items):
     paths = []
     reachable = []
     for root in roots:
-        root = Path(root)
         if not _reachable(root):
             continue
         reachable.append(root)
@@ -209,20 +203,12 @@ def _valid_record(record):
             and isinstance(record.get('artwork'), (dict, type(None))))
 
 
-def enrich_listens(listens, *, asset_dir=ASSET_DIR, index_path=INDEX_PATH, roots=DEFAULT_ROOTS):
+def enrich_listens(listens, *, asset_dir, index_path, roots):
     """Prefer verified local release thumbnails over automatic CAA mappings."""
-    asset_dir, index_path = Path(asset_dir), Path(index_path)
-    roots = tuple(Path(root) for root in roots)
     asset_dir.mkdir(parents=True, exist_ok=True)
-    index_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        index = json.loads(index_path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        index = {}
-    if not isinstance(index, dict) or index.get('version') != 1 or not isinstance(index.get('files'), dict):
-        index = {}
-    records = {k: v for k, v in index.get('files', {}).items() if _valid_record(v)}
-    index = {'version': 1, 'files': records}
+    index = load_state(index_path)
+    files = index['files'] if index.get('version') == 1 and isinstance(index.get('files'), dict) else {}
+    records = {k: v for k, v in files.items() if _valid_record(v)}
     groups = {}
     for listen in listens:
         item = identity(listen)
@@ -230,31 +216,24 @@ def enrich_listens(listens, *, asset_dir=ASSET_DIR, index_path=INDEX_PATH, roots
         groups.setdefault(key, {'identity': item, 'listens': []})['listens'].append(listen)
         # Only this module's validated index is authoritative, not input fields.
         listen.pop('_local_cover', None)
-        listen.pop('_local_cover_match', None)
     paths, reachable = _enumerate(roots, [g['identity'] for g in groups.values()]) if groups else ([], [])
-    available = len(reachable)
     online = set(reachable)
-    probes = 0
-    errors = 0
     for path in paths:
         try:
             stat = path.stat()
         except OSError:
             # A root vanishing mid-run must not destroy its cached records.
-            errors += 1
             continue
         signature = [stat.st_mtime_ns, stat.st_size]
         record = records.get(str(path))
         if record and record.get('signature') == signature:
             continue
         try:
-            probes += 1
             record = _probe(path)
             record['signature'] = signature
             records[str(path)] = record
         except (OSError, ValueError, subprocess.SubprocessError):
             records.pop(str(path), None)
-            errors += 1
     # Cached entries may be reused offline, but never from a removed/configured-out root.
     # Under a reachable root, a record whose file is gone or changed is stale and dropped;
     # unshortlisted files are only stat'ed, never probed.
@@ -279,7 +258,6 @@ def enrich_listens(listens, *, asset_dir=ASSET_DIR, index_path=INDEX_PATH, roots
                     continue
         allowed.append(path)
     ordered = list(dict.fromkeys([*paths, *allowed]))
-    matched, unresolved = [], []
     for group in groups.values():
         item = group['identity']
         candidates = []
@@ -289,10 +267,9 @@ def enrich_listens(listens, *, asset_dir=ASSET_DIR, index_path=INDEX_PATH, roots
                 continue
             method = match_identity(item, record.get('tags', {}))
             if method:
-                candidates.append(({'release_mbid': 0, 'exact_track_artist_album': 1, 'recording_mbid': 2}[method], path, record, method))
+                candidates.append((MATCH_RANK[method], path, record))
         candidates.sort(key=lambda c: c[0])
-        found = None
-        for _, path, record, method in candidates:
+        for _, path, record in candidates:
             artwork = record.get('artwork')
             stale = not artwork or not trusted_local_cover({'_local_cover': artwork.get('cover')}, asset_dir)
             # Folder art can be replaced without touching the audio file, so it is
@@ -304,25 +281,7 @@ def enrich_listens(listens, *, asset_dir=ASSET_DIR, index_path=INDEX_PATH, roots
                 elif stale:
                     artwork = None
             if artwork:
-                found = {**artwork, 'match': method}
+                for listen in group['listens']:
+                    listen['_local_cover'] = artwork['cover']
                 break
-        if found:
-            for listen in group['listens']:
-                listen['_local_cover'] = found['cover']
-                listen['_local_cover_match'] = {'method': found['match'], 'source': found['source']}
-            matched.append({**public_identity(item), **found, 'listens': len(group['listens'])})
-        else:
-            unresolved.append({**public_identity(item), 'reason': 'matched_audio_has_no_readable_art' if candidates else 'no_exact_local_match', 'listens': len(group['listens'])})
-    # ensure_ascii keeps surrogate-escaped (non-UTF-8) filenames encodable and round-trippable.
-    payload = json.dumps(index, ensure_ascii=True)
-    # mkstemp creates the file 0600 from the start; it is never world-readable.
-    fd, temporary = tempfile.mkstemp(prefix=index_path.name + '.', suffix='.tmp', dir=index_path.parent)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-            handle.write(payload)
-        os.replace(temporary, index_path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-    return {'matched': matched, 'unresolved': unresolved, 'matched_identities': len(matched),
-            'unresolved_identities': len(unresolved), 'matched_listens': sum(x['listens'] for x in matched),
-            'roots_available': available, 'probed_files': probes, 'probe_errors': errors}
+    save_state(index_path, {'version': 1, 'files': records})

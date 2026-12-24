@@ -4,15 +4,14 @@ Photos stay on Spotify's CDN, not in the repository. Existing Wikimedia Commons
 portraits always win; this fills artists without a Commons photo.
 """
 import json
-import os
-from pathlib import Path
 import re
 import time
 from urllib.parse import urlsplit
 
 import requests
 
-from artist_portraits import MBID, Resolver, BudgetExceeded, ROOT
+from artist_portraits import BudgetExceeded, Resolver
+from state_cache import load_state, save_state
 
 ARTIST_URL = re.compile(r'https://open\.spotify\.com/artist/([A-Za-z0-9]{22})\Z')
 THUMB_HOSTS = {'i.scdn.co', 'image-cdn-ak.spotifycdn.com', 'image-cdn-fa.spotifycdn.com'}
@@ -20,17 +19,18 @@ TTL = 86400
 RETRY = 3600
 
 
-def _read_response(session, url, *, params=None, limit=100_000):
-    with session.get(url, params=params, timeout=(3, 8), stream=True, allow_redirects=False) as response:
+def _read_oembed(session, artist_url):
+    with session.get('https://open.spotify.com/oembed', params={'url': artist_url}, timeout=(3, 8),
+                     stream=True, allow_redirects=False) as response:
         response.raise_for_status()
         if response.status_code != 200:
             raise ValueError('Unexpected Spotify oEmbed response')
         content = bytearray()
         for chunk in response.iter_content(65536):
             content.extend(chunk)
-            if len(content) > limit:
+            if len(content) > 100_000:
                 raise ValueError('Spotify oEmbed response too large')
-        return bytes(content)
+    return json.loads(content)
 
 
 def valid_record(record, mbid, now):
@@ -62,8 +62,7 @@ def resolve(resolver, mbid):
     if len(urls) != 1:
         raise ValueError('No unambiguous Spotify artist link')
     source = urls.pop()
-    data = json.loads(_read_response(resolver.session, 'https://open.spotify.com/oembed',
-                                     params={'url': source}, limit=100_000))
+    data = _read_oembed(resolver.session, source)
     if not isinstance(data, dict):
         raise ValueError('Invalid Spotify metadata')
     embedded = urlsplit(data.get('iframe_url', ''))
@@ -78,25 +77,16 @@ def resolve(resolver, mbid):
     return record
 
 
-def enrich_spotify_portraits(rows, *, index_path=ROOT / '.state/spotify-portraits.json',
-                             session=None, max_artists=35, seconds=60):
-    index_path = Path(index_path)
-    try:
-        entries = json.loads(index_path.read_text(encoding='utf-8'))
-        if not isinstance(entries, dict):
-            entries = {}
-    except (OSError, ValueError):
-        entries = {}
+def enrich_spotify_portraits(rows, *, index_path, max_artists, seconds):
+    """Set spotify_portrait on rows (from enrich_portraits) that have an MBID but no portrait."""
+    entries = load_state(index_path)
     groups = {}
     for row in rows:
-        row.pop('spotify_portrait', None)
-        mbid = row.get('artist_mbid')
-        if not row.get('portrait') and isinstance(mbid, str) and MBID.fullmatch(mbid):
-            groups.setdefault(mbid, []).append(row)
-    own = session is None
-    session = session or requests.Session()
-    session.headers.setdefault('User-Agent', 'listen-stats/1.0 (artist portraits)')
-    resolver = Resolver(session, seconds=seconds)
+        if row['artist_mbid'] and not row['portrait']:
+            groups.setdefault(row['artist_mbid'], []).append(row)
+    session = requests.Session()
+    session.headers['User-Agent'] = 'listen-stats/1.0 (artist portraits)'
+    resolver = Resolver(session, seconds)
     stats = dict(attempted=0, resolved=0, cached=0, errors=0)
     try:
         for mbid, artists in groups.items():
@@ -129,12 +119,7 @@ def enrich_spotify_portraits(rows, *, index_path=ROOT / '.state/spotify-portrait
                    and (valid_record(entry.get('record'), mid, time.time())
                         or isinstance(entry.get('retry_after'), (int, float))
                         and entry['retry_after'] > time.time())}
-        index_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        temporary = index_path.with_suffix('.tmp')
-        temporary.write_text(json.dumps(entries), encoding='utf-8')
-        temporary.chmod(0o600)
-        os.replace(temporary, index_path)
+        save_state(index_path, entries)
     finally:
-        if own:
-            session.close()
+        session.close()
     return stats

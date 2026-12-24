@@ -1,7 +1,7 @@
 """Artist-only portraits from MBID -> MusicBrainz -> Wikidata P18 -> Commons.
 
 Release artwork is never a candidate. The private index caches successes and
-misses; only resized JPEGs and their public attribution reach the gallery.
+misses; only resized JPEGs and their public attribution reach the site.
 """
 import hashlib
 from html.parser import HTMLParser
@@ -16,40 +16,14 @@ from urllib.parse import unquote, urlsplit
 import requests
 from PIL import Image, ImageOps
 
-ROOT = Path(__file__).resolve().parent
-PUBLIC = ROOT / 'site'
-INDEX_PATH = ROOT / '.state/artist-portraits.json'
+from state_cache import load_state, save_state
+
 MBID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z')
 PORTRAIT = re.compile(r'assets/portraits/([0-9a-f]{64})\.jpg\Z')
 SUCCESS_TTL = 30 * 86400
 MISS_TTL = 86400
 ERROR_TTL = 300
 CHANGES = 'Resized to a maximum of 400 pixels and converted to JPEG; metadata removed.'
-
-
-def artist_name(listen):
-    """Use exactly the generators' first-credit grouping, not all collaborators."""
-    meta = listen['track_metadata']
-    artists = (meta.get('mbid_mapping') or {}).get('artists')
-    return artists[0]['artist_credit_name'] if artists else meta.get('artist_name', 'Unknown')
-
-
-def artist_identities(listens):
-    """A name cohort needs one consistent first-credit MBID, with no unknowns."""
-    candidates = {}
-    for listen in listens:
-        name = artist_name(listen)
-        artists = (listen['track_metadata'].get('mbid_mapping') or {}).get('artists') or []
-        mbid = artists[0].get('artist_mbid') if artists else None
-        mbid = mbid.lower() if isinstance(mbid, str) else None
-        if not mbid or not MBID.fullmatch(mbid):
-            mbid = None
-        candidates.setdefault(name, set()).add(mbid)
-    return {name: next(iter(ids)) if len(ids) == 1 else None for name, ids in candidates.items()}
-
-
-def portrait_fields(mbid=None):
-    return dict(artist_mbid=mbid, portrait=None, portrait_source=None, portrait_attribution=None)
 
 
 def safe_url(value, hosts=None):
@@ -142,10 +116,10 @@ class ProviderError(requests.RequestException):
 
 class Resolver:
     """Serial GETs with one bounded transient retry, never redirects."""
-    def __init__(self, session, seconds=90, max_requests=112):
+    def __init__(self, session, seconds):
         self.session = session
         self.deadline = time.monotonic() + seconds
-        self.remaining = max_requests
+        self.remaining = 112
         self.last_mb = 0
 
     def get(self, url, *, params=None, image=False):
@@ -241,8 +215,7 @@ class Resolver:
         raise last_error
 
     def resolve_photo(self, mbid, qid, filename, public):
-        mb_url = f'https://musicbrainz.org/artist/{mbid}'
-        if not isinstance(filename, str) or Path(filename).suffix.lower() not in {'.jpg', '.jpeg', '.png', '.webp'}:
+        if Path(filename).suffix.lower() not in {'.jpg', '.jpeg', '.png', '.webp'}:
             raise ValueError('Not a photographic image format')
         result = self.get('https://commons.wikimedia.org/w/api.php', params={
             'action': 'query', 'format': 'json', 'prop': 'imageinfo', 'titles': 'File:' + filename,
@@ -300,7 +273,7 @@ class Resolver:
             'artist': author.text, 'credit': credit.text, 'attribution': attribution.text,
             'attribution_urls': sorted(set(author.links + credit.links + attribution.links)),
             'license': license_name, 'license_url': license_url, 'source_url': source,
-            'musicbrainz_url': mb_url, 'wikidata_url': f'https://www.wikidata.org/wiki/{qid}',
+            'musicbrainz_url': f'https://musicbrainz.org/artist/{mbid}', 'wikidata_url': f'https://www.wikidata.org/wiki/{qid}',
             'image_title': title, 'changes': CHANGES, 'restrictions': restrictions})
 
 
@@ -339,35 +312,17 @@ def valid_cached(record, mbid, public):
         return False
 
 
-def enrich_portraits(data, day, listens, *, public=PUBLIC, index_path=INDEX_PATH,
-                     seconds=90, max_artists=28, session=None, extra=None):
-    """Enrich displayed artists only; failures leave null or verified cached portraits.
-
-    `extra` rows already carry a verified artist_mbid (credited artists from the
-    profile pages) and keep it; the name-grouped rows are re-identified here.
-    """
-    public, index_path = Path(public), Path(index_path)
-    identities = artist_identities(listens)
-    rows = [*data.get('top_artists', []), *day.get('artists', [])]
+def enrich_portraits(rows, *, public, index_path, seconds, max_artists):
+    """Set portrait fields on {name, artist_mbid} rows; failures leave null or verified cached portraits."""
     for row in rows:
-        row.update(portrait_fields(identities.get(row['name'])))
-    for row in extra or []:
-        mbid = row.get('artist_mbid')
-        mbid = mbid.lower() if isinstance(mbid, str) and MBID.fullmatch(mbid.lower()) else None
-        row.update(portrait_fields(mbid))
-        rows.append(row)
+        row.update(artist_mbid=row['artist_mbid'] if MBID.fullmatch(row['artist_mbid']) else None,
+                   portrait=None, portrait_attribution=None)
     stats = dict(resolved=0, cached=0, unavailable=0, attempted=0, errors=0)
-    try:
-        index = json.loads(index_path.read_text(encoding='utf-8'))
-        entries = index['artists'] if isinstance(index, dict) and index.get('version') == 1 else {}
-        if not isinstance(entries, dict):
-            entries = {}
-    except (OSError, ValueError, KeyError, TypeError):
-        entries = {}
-    own_session = session is None
-    session = session or requests.Session()
-    session.headers.update({'User-Agent': 'listen-stats/1.0 (artist portraits)'})
-    resolver = Resolver(session, seconds=seconds)
+    index = load_state(index_path)
+    entries = index['artists'] if index.get('version') == 1 and isinstance(index.get('artists'), dict) else {}
+    session = requests.Session()
+    session.headers['User-Agent'] = 'listen-stats/1.0 (artist portraits)'
+    resolver = Resolver(session, seconds)
     results = {}
     failures = 0
     try:
@@ -381,8 +336,7 @@ def enrich_portraits(data, day, listens, *, public=PUBLIC, index_path=INDEX_PATH
                 results[mbid] = record
                 stats['cached'] += 1
             retry = entry.get('retry_after', 0)
-            obsolete_miss = entry.get('reason') == 'No unambiguous Wikidata image'
-            if not obsolete_miss and isinstance(retry, (int, float)) and retry > time.time() and (good or not record):
+            if isinstance(retry, (int, float)) and retry > time.time() and (good or not record):
                 continue
             if stats['attempted'] >= max_artists or failures >= 3 or time.monotonic() >= resolver.deadline:
                 continue
@@ -416,17 +370,9 @@ def enrich_portraits(data, day, listens, *, public=PUBLIC, index_path=INDEX_PATH
         for row in rows:
             record = results.get(row['artist_mbid'])
             if record:
-                row.update({key: record[key] for key in portrait_fields()})
+                row.update(portrait=record['portrait'], portrait_attribution=record['portrait_attribution'])
         stats['unavailable'] = sum(row['portrait'] is None for row in rows)
-        try:
-            index_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            temporary = index_path.with_suffix('.tmp')
-            temporary.write_text(json.dumps({'version': 1, 'artists': entries}, ensure_ascii=False), encoding='utf-8')
-            temporary.chmod(0o600)
-            os.replace(temporary, index_path)
-        except OSError:
-            stats['errors'] += 1
+        save_state(index_path, {'version': 1, 'artists': entries})
     finally:
-        if own_session:
-            session.close()
+        session.close()
     return stats
