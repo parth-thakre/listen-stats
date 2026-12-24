@@ -38,20 +38,22 @@ Fork the repo, enable **Settings → Pages → Source: GitHub Actions**, and con
 - **Secrets** (*Settings → Secrets and variables → Actions → Secrets*):
   - `LASTFM_API_KEY` — optional Last.fm API key (required only when `LASTFM_USER` is set)
 
-The included workflow rebuilds in `--public` mode on every push to `main`, manual dispatch, and every 6 hours, caching `.state/` between runs.
+The included workflow rebuilds with `--public --covers --portraits` on every push to `main`, manual dispatch, and every 6 hours, caching `.state/` and portraits between runs.
 
 ### Self-hosted private mode (with artwork)
 
 For a private server (not redistributed publicly on GitHub Pages):
 
 ```sh
-# Pull embedded/folder art from your own music library + cache covers locally
+# Pull embedded/folder art from your own music library (needs ffmpeg) + cache covers locally
 LB_LIBRARY_ROOTS=/path/to/music python3 build.py --user YOUR_LB_USERNAME --cache-covers
 ```
 
 ## Public hosting & copyright notes
 
-- **Public builds (`--public`)** use deterministic gradient monogram tiles so you never redistribute copyrighted album covers or violate third-party API terms.
+- **Public builds (`--public`)** use deterministic gradient monogram tiles, so nothing copyrighted is published. Two flags, both set by the Pages workflow, opt in to artwork:
+  - `--covers` links covers from the Cover Art Archive, Last.fm and Apple CDNs without rehosting them.
+  - `--portraits` publishes openly licensed Wikimedia Commons photos, credited on the site's Credits page, and links Spotify CDN photos for artists without one.
 - **Last.fm data** is optional and subject to the [Last.fm API Terms of Service](https://www.last.fm/api/tos) (non-commercial use with attribution).
 - **Artist & recording metadata** comes from [ListenBrainz](https://listenbrainz.org/) and [MusicBrainz](https://musicbrainz.org/).
 
