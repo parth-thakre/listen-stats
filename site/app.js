@@ -1,20 +1,18 @@
 (() => {
 'use strict';
-const L = window.LIBRARY, P = window.PROFILE || {}, view = document.querySelector('#view');
+const L = window.LIBRARY, view = document.querySelector('#view');
 if (!L) { view.innerHTML = '<p class="empty">The library file is missing. Run the stats refresh, then reload this page.</p>'; return; }
 
 /* ---------- data ---------- */
-const TZ_OFF = Number.isFinite(L.tz_offset) ? L.tz_offset : 0;
-const TZ_LABEL = L.tz_name || 'UTC';
-const STANDALONE = Boolean(L.standalone);
-const FALLBACK = 'assets/cover-unavailable.svg';
+const isoAt = ts => new Date((ts + L.tz_offset) * 1000).toISOString();
+const dayOf = ts => isoAt(ts).slice(0, 10);
 const artists = L.artists.map(([name, mbid, area], i) => ({i, name, mbid, area}));
 const albums = L.albums.map(([title, people, cover], i) => ({i, title, people, cover}));
 const tracks = L.tracks.map(([title, artist, credit, cover, length, year, genres], i) => ({i, title, artist, credit, cover, length, year, genres}));
 const genreNames = L.genres;
 const listens = L.listens.map(([ts, t, al, sec]) => {
-  const d = new Date((ts + TZ_OFF) * 1000), day = d.toISOString().slice(0, 10);
-  return {ts, t, al, sec, day, month: day.slice(0, 7), hour: d.getUTCHours(), wd: (d.getUTCDay() + 6) % 7};
+  const iso = isoAt(ts);
+  return {ts, t, al, sec, day: iso.slice(0, 10), month: iso.slice(0, 7), hour: +iso.slice(11, 13)};
 });
 const firstDay = listens[0].day, lastDay = listens.at(-1).day;
 const addDays = (day, k) => new Date(Date.parse(day + 'T00:00:00Z') + k * 864e5).toISOString().slice(0, 10);
@@ -32,23 +30,7 @@ for (const l of listens) {
   for (const a of tracks[l.t].credit) { push(byArtist, a, l); if (!firstHeard.has(a)) firstHeard.set(a, l.day); }
 }
 
-// Portraits embedded directly in library.js, with fallback to older snapshots if present.
-const faces = new Map(Object.entries(L.portraits || {}));
-if (!faces.size) {
-  const spotifyOk = a => {
-    const s = a.spotify_portrait;
-    return s && a.artist_mbid && s.artist_mbid === a.artist_mbid
-      && /^https:\/\/(?:i\.scdn\.co|image-cdn-(?:ak|fa)\.spotifycdn\.com)\/image\/[A-Za-z0-9]+$/.test(s.url) ? s.url : null;
-  };
-  [...Object.values(P.ranges || {}).flatMap(r => r.top_artists),
-   ...(P.origins?.areas || []).flatMap(o => [o.lead, ...o.top]),
-   ...Object.values(P.compare || {}).flatMap(c => [c.now.top_artist, c.prev.top_artist]),
-   ...(window.LB?.top_artists || []), ...(window.DAY?.artists || [])].forEach(a => {
-    if (!a?.name || faces.has(a.name)) return;
-    const src = a.portrait || spotifyOk(a);
-    if (src) faces.set(a.name, src);
-  });
-}
+const faces = new Map(Object.entries(L.portraits));
 
 /* ---------- ranges & state ---------- */
 const RANGES = {
@@ -60,13 +42,12 @@ const RANGES = {
 let range = RANGES[localStorage.getItem('lb-range')] ? localStorage.getItem('lb-range') : 'month';
 let sortMode = 'plays', listFilter = '', activeHour = null;
 const R = () => RANGES[range];
-const startDay = () => R().start < firstDay ? firstDay : R().start;
 const inRange = rows => rows.filter(l => l.day >= R().start);
-const prevRows = rows => {
+const prevRows = () => {
   const r = R();
   if (!r.len) return null;
   const from = addDays(r.start, -r.len);
-  return rows.filter(l => l.day >= from && l.day < r.start);
+  return listens.filter(l => l.day >= from && l.day < r.start);
 };
 const Long = () => R().long[0].toUpperCase() + R().long.slice(1);
 
@@ -88,11 +69,11 @@ function tally(rows) {
 const cache = new Map();
 const rangeTally = () => cache.get(range) || cache.set(range, tally(inRange(listens))).get(range);
 
+// Entries arrive from tally() already sorted by plays.
 function sortEntries(items, mode) {
-  const copy = items.slice();
-  if (mode === 'time') return copy.sort((a, b) => b.sec - a.sec || b.n - a.n);
-  if (mode === 'recent') return copy.sort((a, b) => b.last - a.last || b.n - a.n);
-  return copy.sort((a, b) => b.n - a.n || b.sec - a.sec);
+  if (mode === 'time') return items.slice().sort((a, b) => b.sec - a.sec || b.n - a.n);
+  if (mode === 'recent') return items.slice().sort((a, b) => b.last - a.last || b.n - a.n);
+  return items;
 }
 
 /* ---------- formatting ---------- */
@@ -104,7 +85,7 @@ const mmss = ms => { const s = Math.round(ms / 1000); return `${Math.floor(s / 6
 const dfmt = (day, o = {day: 'numeric', month: 'short', year: 'numeric'}) => new Date(day + 'T00:00:00Z').toLocaleDateString('en-GB', {timeZone: 'UTC', ...o});
 const short = day => dfmt(day, {day: 'numeric', month: 'short'});
 const mfmt = (m, o = {month: 'long', year: 'numeric'}) => dfmt(m + '-01', o);
-const clock = ts => new Date((ts + TZ_OFF) * 1000).toISOString().slice(11, 16);
+const clock = ts => isoAt(ts).slice(11, 16);
 const pct = (a, b) => b ? Math.round(a / b * 100) : 0;
 const WD = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 const hourName = h => h === 0 ? 'Midnight' : h === 12 ? 'Noon' : `${h % 12} ${h < 12 ? 'am' : 'pm'}`;
@@ -112,7 +93,7 @@ const ago = ts => {
   const d = Math.max(0, Math.round(Date.parse(L.generated_at) / 1000) - ts);
   if (d < 3600) return `${Math.max(1, Math.round(d / 60))}m ago`;
   if (d < 86400) return `${Math.round(d / 3600)}h ago`;
-  return short(new Date((ts + TZ_OFF) * 1000).toISOString().slice(0, 10));
+  return short(dayOf(ts));
 };
 
 /* ---------- pieces ---------- */
@@ -121,31 +102,28 @@ const monogram = s => {
   const chars = words.slice(0, 2).map(w => (w.match(/[\p{L}\p{N}]/u) || [''])[0]).filter(Boolean);
   return esc((chars.join('') || '?').toUpperCase());
 };
-const letter = s => monogram(s);
 const hueOf = s => {
   let h = 2166136261;
   for (const ch of String(s || '')) h = Math.imul(h ^ ch.codePointAt(0), 16777619);
   return Math.abs(h) % 360;
 };
-const artSrc = src => src && src !== FALLBACK ? src : null;
 const art = (src, title, cls = '') => {
   const h = hueOf(title), m = monogram(title);
-  return artSrc(src)
+  return src
     ? `<img class="art ${cls}" src="${esc(src)}" alt="" loading="lazy" data-letter="${m}" data-hue="${h}">`
     : `<span class="art blank ${cls}" style="--h:${h}" aria-hidden="true">${m}</span>`;
 };
-const faceSrc = a => artSrc(faces.get(artists[a].name));
-const trackSrc = t => artSrc(tracks[t].cover || albums[byTrack.get(t)?.[0]?.al]?.cover);
-const albumSrc = al => artSrc(albums[al].cover);
+const faceSrc = a => faces.get(artists[a].name);
+const trackSrc = t => tracks[t].cover || albums[byTrack.get(t)?.[0]?.al]?.cover;
 const face = (a, cls = '') => art(faceSrc(a), artists[a].name, 'face ' + cls);
 const trackArt = (t, cls) => art(trackSrc(t), tracks[t].title, cls);
-const albumArt = (al, cls) => art(albumSrc(al), albums[al].title, cls);
+const albumArt = (al, cls) => art(albums[al].cover, albums[al].title, cls);
 document.addEventListener('error', e => {
   const im = e.target;
   if (im.tagName !== 'IMG' || !im.dataset.letter) return;
   const s = document.createElement('span');
   s.className = im.className + ' blank'; s.textContent = im.dataset.letter;
-  if (im.dataset.hue) s.style.setProperty('--h', im.dataset.hue);
+  s.style.setProperty('--h', im.dataset.hue);
   s.setAttribute('aria-hidden', 'true');
   im.replaceWith(s);
 }, true);
@@ -155,28 +133,19 @@ const A = (path, text, cls = '') => `<a href="${href(path)}"${cls ? ` class="${c
 const go = path => `data-go="${href(path)}"`;
 const extLink = (url, label) => `<a class="ext" href="${esc(url)}" target="_blank" rel="noopener">${esc(label)} ↗</a>`;
 const spotifySearch = q => `https://open.spotify.com/search/${encodeURIComponent(q)}`;
-const credits = t => tracks[t].credit.length
-  ? tracks[t].credit.map(a => A(`artist/${a}`, artists[a].name)).join(', ') : esc(tracks[t].artist);
-const albumCredits = al => albums[al].people.map(a => A(`artist/${a}`, artists[a].name)).join(', ');
+const artistLinks = ids => ids.map(a => A(`artist/${a}`, artists[a].name)).join(', ');
+const credits = t => artistLinks(tracks[t].credit);
+const albumCredits = al => artistLinks(albums[al].people);
 const head = (title, extra = '') => `<div class="head"><h2>${title}</h2>${extra}</div>`;
 const crumb = (path, label) => `<a class="crumb" href="${href(path)}">← ${esc(label)}</a>`;
-const safeImgUrl = u => {
-  if (typeof u !== 'string' || !u || u === FALLBACK) return null;
-  if (/^assets\/[A-Za-z0-9._/-]+$/.test(u) && !u.includes('..')) return u;
+const safeUrl = (u, protocols) => {
   try {
     const parsed = new URL(u);
-    if (parsed.protocol === 'https:') return parsed.href;
-  } catch {}
-  return null;
+    return protocols.includes(parsed.protocol) ? parsed.href : null;
+  } catch { return null; }
 };
-const safeHttpUrl = u => {
-  if (typeof u !== 'string' || !u) return null;
-  try {
-    const parsed = new URL(u);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.href;
-  } catch {}
-  return null;
-};
+const safeImgUrl = u => /^assets\/[A-Za-z0-9._/-]+$/.test(u) && !u.includes('..') ? u : safeUrl(u, ['https:']);
+const safeHttpUrl = u => safeUrl(u, ['https:', 'http:']);
 const heroWrap = (bgSrc, inner) => {
   const safe = safeImgUrl(bgSrc);
   return `<div class="hero-wrap">${safe ? `<div class="hero-bg" data-bg="${esc(safe)}"></div>` : ''}<div class="hero">${inner}</div></div>`;
@@ -186,31 +155,19 @@ let limit = 50;
 const moreButton = (total, shown = limit) => total > shown
   ? `<button class="more" type="button" data-more>Show ${n(Math.min(50, total - shown))} more of ${n(total)}</button>` : '';
 
+// Right-hand figures for a ranked row: the active sort's metric over the play count.
+const metricCell = (e, metric, byPlays) => metric === 'time' ? `${dur(e.sec)}<br><small>${plays(e.n)}</small>`
+  : metric === 'recent' ? `${short(dayOf(e.last))}<br><small>${plays(e.n)}</small>` : byPlays;
 function artistRows(items, cap = limit, metric = 'plays') {
-  const max = items[0]?.[metric === 'time' ? 'sec' : 'n'] || 1;
-  return `<ol class="rows">${items.slice(0, cap).map((e, i) => {
-    const val = metric === 'time' ? e.sec : e.n;
-    const right = metric === 'time'
-      ? `${dur(e.sec)}<br><small>${plays(e.n)}</small>`
-      : metric === 'recent' && e.last
-        ? `${short(new Date((e.last + TZ_OFF) * 1000).toISOString().slice(0, 10))}<br><small>${plays(e.n)}</small>`
-        : `${plays(e.n)}<br><small>${dur(e.sec)}</small>`;
-    return `<li ${go(`artist/${e.k}`)}><span class="rank">${i + 1}</span>${face(e.k, 'sm')}
-      <span>${A(`artist/${e.k}`, artists[e.k].name, 't1')}<span class="meter"><i style="width:${val / max * 100}%"></i></span></span>
-      <span class="n">${right}</span></li>`;
-  }).join('')}</ol>`;
+  const key = metric === 'time' ? 'sec' : 'n', max = items[0]?.[key] || 1;
+  return `<ol class="rows">${items.slice(0, cap).map((e, i) => `<li ${go(`artist/${e.k}`)}><span class="rank">${i + 1}</span>${face(e.k, 'sm')}
+      <span>${A(`artist/${e.k}`, artists[e.k].name, 't1')}<span class="meter"><i style="width:${e[key] / max * 100}%"></i></span></span>
+      <span class="n">${metricCell(e, metric, `${plays(e.n)}<br><small>${dur(e.sec)}</small>`)}</span></li>`).join('')}</ol>`;
 }
 function trackRows(items, cap = limit, numbered = true, metric = 'plays') {
-  return `<ol class="rows">${items.slice(0, cap).map((e, i) => {
-    const right = metric === 'time'
-      ? `${dur(e.sec)}<br><small>${plays(e.n)}</small>`
-      : metric === 'recent' && e.last
-        ? `${short(new Date((e.last + TZ_OFF) * 1000).toISOString().slice(0, 10))}<br><small>${plays(e.n)}</small>`
-        : plays(e.n);
-    return `<li ${go(`track/${e.k}`)}><span class="rank">${numbered ? i + 1 : ''}</span>${trackArt(e.k, 'sm')}
+  return `<ol class="rows">${items.slice(0, cap).map((e, i) => `<li ${go(`track/${e.k}`)}><span class="rank">${numbered ? i + 1 : ''}</span>${trackArt(e.k, 'sm')}
       <span>${A(`track/${e.k}`, tracks[e.k].title, 't1')}<span class="t2">${credits(e.k)}</span></span>
-      <span class="n">${right}</span></li>`;
-  }).join('')}</ol>`;
+      <span class="n">${metricCell(e, metric, plays(e.n))}</span></li>`).join('')}</ol>`;
 }
 function albumRows(items, cap = limit) {
   return `<ol class="rows plain">${items.slice(0, cap).map(e => `<li ${go(`album/${e.k}`)}>${albumArt(e.k, 'sm')}<span>${A(`album/${e.k}`, albums[e.k].title, 't1')}<span class="t2">${albumCredits(e.k)}</span></span><span class="n">${plays(e.n)}</span></li>`).join('')}</ol>`;
@@ -230,11 +187,10 @@ function playRows(rows, cap = limit, showDay = true) {
 function bars(items, h = 140) {
   const max = Math.max(1, ...items.map(i => i.v));
   return `<div class="bars" style="height:${h}px">${items.map(i => {
-    const cls = `bar${i.off ? ' off' : ''}${i.active ? ' active' : ''}`;
-    if (i.href) {
-      return `<a class="${cls}" href="${href(i.href)}" data-tip="${esc(i.tip)}" aria-label="${esc(i.tip)}"><i style="height:${i.v ? Math.max(2, i.v / max * 100) : 0}%"></i></a>`;
-    }
-    return `<button type="button" class="${cls}"${i.hour != null ? ` data-hour="${i.hour}"` : ''}${i.readout ? ` data-readout="${esc(i.readout)}"` : ''} data-tip="${esc(i.tip)}" aria-label="${esc(i.tip)}"><i style="height:${i.v ? Math.max(2, i.v / max * 100) : 0}%"></i></button>`;
+    const attrs = `data-tip="${esc(i.tip)}" aria-label="${esc(i.tip)}"`;
+    const fill = `<i style="height:${i.v ? Math.max(2, i.v / max * 100) : 0}%"></i>`;
+    if (i.href) return `<a class="bar${i.off ? ' off' : ''}" href="${href(i.href)}" ${attrs}>${fill}</a>`;
+    return `<button type="button" class="bar${i.active ? ' active' : ''}"${i.hour != null ? ` data-hour="${i.hour}"` : ''}${i.readout ? ` data-readout="${esc(i.readout)}"` : ''} ${attrs}>${fill}</button>`;
   }).join('')}</div>`;
 }
 const axis = labels => `<div class="axis">${labels.map(l => `<span>${esc(l)}</span>`).join('')}</div>`;
@@ -246,22 +202,17 @@ function monthChart(rows) {
     + axis([mfmt(months[0], {month: 'short'}), mfmt(months.at(-1), {month: 'short', year: 'numeric'})]);
 }
 function hourChart(rows) {
-  const h = Array(24).fill(0), byH = Array.from({length: 24}, () => []);
-  rows.forEach(l => { h[l.hour]++; byH[l.hour].push(l); });
-  const peak = h.indexOf(Math.max(...h));
+  const byH = Array.from({length: 24}, () => []);
+  rows.forEach(l => byH[l.hour].push(l));
+  const h = byH.map(sub => sub.length), peak = h.indexOf(Math.max(...h));
   const sel = activeHour != null && h[activeHour] ? activeHour : null;
   const readoutFor = i => {
-    const sub = byH[i];
-    if (!sub.length) return `<b>${hourName(i)}</b> · no plays`;
-    const topT = [...count(sub, l => l.t)].sort((a, b) => b[1] - a[1])[0];
-    return `<b>${hourName(i)}</b> · ${plays(sub.length)} · most played: ${A(`track/${topT[0]}`, tracks[topT[0]].title)}`;
+    const [top] = [...count(byH[i], l => l.t)].sort((a, b) => b[1] - a[1])[0];
+    return `<b>${hourName(i)}</b> · ${plays(h[i])} · most played: ${A(`track/${top}`, tracks[top].title)}`;
   };
-  return `<div data-hour-chart>` + bars(h.map((v, i) => ({
-    v, hour: i, active: sel === i,
-    tip: `${hourName(i)}: ${plays(v)}`,
-    readout: `${hourName(i)}: ${plays(v)}`,
-  })), 120) + axis(['Midnight', '6 am', 'Noon', '6 pm', '11 pm'])
-    + `<p class="chart-readout">${sel != null ? readoutFor(sel) : h[peak] ? `Peak: ${readoutFor(peak)} <span class="note">(tap any bar)</span>` : ''}</p></div>`;
+  return bars(h.map((v, i) => ({v, hour: i, active: sel === i, tip: `${hourName(i)}: ${plays(v)}`})), 120)
+    + axis(['Midnight', '6 am', 'Noon', '6 pm', '11 pm'])
+    + `<p class="chart-readout">${sel != null ? readoutFor(sel) : `Peak: ${readoutFor(peak)} <span class="note">(tap any bar)</span>`}</p>`;
 }
 function dayChart(days, rows) {
   const c = count(rows, l => l.day);
@@ -280,7 +231,7 @@ const rangeNote = () => R().len ? `${short(R().start)} to ${short(lastDay)}` : r
 
 /* ---------- pages ---------- */
 function home() {
-  const T = rangeTally(), prev = prevRows(listens), B = prev && tally(prev);
+  const T = rangeTally(), prev = prevRows(), B = prev && tally(prev);
   const fresh = T.artists.filter(e => firstHeard.get(e.k) >= R().start);
   const weeks = [], wc = count(listens, l => mondayOf(l.day));
   for (let w = mondayOf(firstDay); w <= lastDay; w = addDays(w, 7)) weeks.push(w);
@@ -367,7 +318,7 @@ function albumPage(i) {
   const d = scoped(all), T = tally(d.rows), year = tracks[all[0].t].year;
   const leadArtist = al.people[0] != null ? artists[al.people[0]].name : '';
   return `${crumb('albums', 'Albums')}
-    ${heroWrap(albumSrc(i), `${albumArt(i)}<div><p class="kind">Album${year ? `, ${A(`decade/${Math.floor(year / 10) * 10}`, year)}` : ''}</p><h1>${esc(al.title)}</h1>
+    ${heroWrap(al.cover, `${albumArt(i)}<div><p class="kind">Album${year ? `, ${A(`decade/${Math.floor(year / 10) * 10}`, year)}` : ''}</p><h1>${esc(al.title)}</h1>
       <p class="by">${albumCredits(i)}</p>
       <div class="hero-actions">${extLink(spotifySearch(`${al.title} ${leadArtist}`.trim()), 'Spotify')}</div></div>`)}
     ${scopeNote(d)}
@@ -407,7 +358,7 @@ function spanPage(kind, title, days, prevPath, nextPath) {
   const single = days.length === 1;
   return `${crumb('calendar', 'Calendar')}<h1 class="page-title">${esc(title)}</h1>${pager}
     <div class="stats">${stat(n(T.n), 'listens')}${stat(dur(T.sec), 'listening time')}${stat(n(T.artists.length), 'artists')}${stat(n(T.tracks.length), 'songs')}${single ? '' : stat(`${n(T.days)} of ${n(days.length)}`, 'days you listened')}</div>
-    ${single ? `<section class="two"><div>${head('In order', `<span class="note">${esc(TZ_LABEL)}</span>`)}${playRows(rows, 1000, false)}</div><div>${head('Top artists')}${artistRows(T.artists, 10)}<section>${head('Time of day')}${hourChart(rows)}</section></div></section>`
+    ${single ? `<section class="two"><div>${head('In order', `<span class="note">${esc(L.tz_name)}</span>`)}${playRows(rows, 1000, false)}</div><div>${head('Top artists')}${artistRows(T.artists, 10)}<section>${head('Time of day')}${hourChart(rows)}</section></div></section>`
       : `<section>${head('By day')}${dayChart(days, rows)}</section>
          <section class="two"><div>${head('Top artists')}${artistRows(T.artists, 10)}</div><div>${head('Top songs')}${trackRows(T.tracks, 10)}</div></section>
          <section>${head('Top albums')}${albumGrid(T.albums, 6)}</section>`}`;
@@ -521,19 +472,19 @@ function duetsPage() {
     const c = [...new Set(tracks[l.t].credit)].sort((a, b) => a - b);
     for (let i = 0; i < c.length; i++) for (let j = i + 1; j < c.length; j++) { const k = c[i] + ',' + c[j]; pairs.set(k, (pairs.get(k) || 0) + 1); }
   });
-  const list = [...pairs].sort((a, b) => b[1] - a[1]).slice(0, 30), sim = L.similar_users || P.similar_users || [];
+  const list = [...pairs].sort((a, b) => b[1] - a[1]).slice(0, 30), sim = L.similar_users;
   const pairings = `<div>${head('Top pairings')}${list.length ? `<ol class="rows plain">${list.map(([k, v]) => {
     const [a, b] = k.split(',').map(Number);
     return `<li ${go(`artist/${a}`)}><span class="pair">${face(a, 'xs')}${face(b, 'xs')}</span><span>${A(`artist/${a}`, artists[a].name, 't1')}<span class="t2">with ${A(`artist/${b}`, artists[b].name)}</span></span><span class="n">${plays(v)}</span></li>`;
   }).join('')}</ol>` : `<p class="empty">No shared credits in ${esc(R().long)}.</p>`}</div>`;
-  const simCol = sim.length ? `<div>${head('Similar listeners')}<p class="note lead">ListenBrainz users whose taste overlaps with yours. Opens on ListenBrainz.</p><ol class="rows plain">${sim.map(s => `<li><span class="art blank xs face">${letter(s.user)}</span><span><a class="t1" href="https://listenbrainz.org/user/${encodeURIComponent(s.user)}/" target="_blank" rel="noopener">${esc(s.user)}</a></span><span class="n">${Math.round(s.similarity * 100)}% similar</span></li>`).join('')}</ol></div>` : '';
+  const simCol = sim.length ? `<div>${head('Similar listeners')}<p class="note lead">ListenBrainz users whose taste overlaps with yours. Opens on ListenBrainz.</p><ol class="rows plain">${sim.map(s => `<li><span class="art blank xs face">${monogram(s.user)}</span><span><a class="t1" href="https://listenbrainz.org/user/${encodeURIComponent(s.user)}/" target="_blank" rel="noopener">${esc(s.user)}</a></span><span class="n">${Math.round(s.similarity * 100)}% similar</span></li>`).join('')}</ol></div>` : '';
   return `<h1 class="page-title">${sim.length ? 'Duets and similar listeners' : 'Duets'}</h1><p class="sub">Artists credited together on the songs you played in ${esc(R().long)}</p>
     <section${sim.length ? ' class="two"' : ''}>${pairings}${simCol}</section>`;
 }
 function habitsPage() {
   const rows = inRange(listens), T = rangeTally();
   if (!rows.length) return `<h1 class="page-title">Habits</h1><p class="empty">Nothing played in ${esc(R().long)}.</p>`;
-  const from = startDay(), span = daysBetween(from, lastDay) + 1, daySet = new Set(rows.map(l => l.day));
+  const from = R().start < firstDay ? firstDay : R().start, span = daysBetween(from, lastDay) + 1, daySet = new Set(rows.map(l => l.day));
   let best = {len: 0}, run = 0, runStart = null;
   const wdDays = Array(7).fill(0);
   for (let d = from; d <= lastDay; d = addDays(d, 1)) {
@@ -544,7 +495,7 @@ function habitsPage() {
   rows.forEach((l, k) => { if (!k || l.ts - rows[k - 1].ts > 1800) sessions.push([l]); else sessions.at(-1).push(l); });
   const sizes = sessions.map(s => s.length).sort((a, b) => a - b), longest = sessions.reduce((a, b) => b.length > a.length ? b : a);
   const wd = Array(7).fill(0);
-  rows.forEach(l => wd[l.wd]++);
+  rows.forEach(l => wd[weekdayOf(l.day)]++);
   const weekend = wd[5] + wd[6], weekendDays = wdDays[5] + wdDays[6], weekdayDays = span - weekendDays;
   const once = T.tracks.filter(e => e.n === 1).length;
   const [loopKey, loopN] = [...count(rows, l => l.day + '|' + l.t)].sort((a, b) => b[1] - a[1])[0];
@@ -567,7 +518,7 @@ function habitsPage() {
     </section>
     <section class="two">
       <div>${head('Day of the week')}<p class="note lead">Average plays per day</p><div data-wd-chart>${bars(wd.map((v, k) => { const avgD = (wdDays[k] ? v / wdDays[k] : 0).toFixed(1); return {v: wdDays[k] ? v / wdDays[k] : 0, tip: `${WD[k]}: ${avgD} plays/day`, readout: `${WD[k]} · ${avgD} plays/day (${plays(v)} total)`}; }), 140)}${axis(['Mon', 'Wed', 'Fri', 'Sun'])}<p class="chart-readout"></p></div></div>
-      <div>${head('Time of day')}<p class="note lead">${esc(TZ_LABEL)}</p>${hourChart(rows)}</div>
+      <div>${head('Time of day')}<p class="note lead">${esc(L.tz_name)}</p>${hourChart(rows)}</div>
     </section>`;
 }
 function searchPage(q) {
@@ -585,9 +536,9 @@ function searchPage(q) {
     ${al.length ? `<section>${head('Albums')}${albumGrid(al, 12)}</section>` : ''}`;
 }
 function creditsPage() {
-  const list = L.portrait_credits || [];
+  const list = L.portrait_credits;
   return `<h1 class="page-title">Credits &amp; data sources</h1>
-    <p class="sub">Listening history from <a href="https://listenbrainz.org/" target="_blank" rel="noopener">ListenBrainz</a>${L.sources?.lastfm ? ' and <a href="https://www.last.fm/" target="_blank" rel="noopener">Last.fm</a>' : ''}, enriched with <a href="https://musicbrainz.org/" target="_blank" rel="noopener">MusicBrainz</a> metadata.</p>
+    <p class="sub">Listening history from <a href="https://listenbrainz.org/" target="_blank" rel="noopener">ListenBrainz</a>${L.sources.lastfm ? ' and <a href="https://www.last.fm/" target="_blank" rel="noopener">Last.fm</a>' : ''}, enriched with <a href="https://musicbrainz.org/" target="_blank" rel="noopener">MusicBrainz</a> metadata.</p>
     ${list.length ? `<section>${head('Artist portrait attributions', `<span class="note">${n(list.length)} licensed photos</span>`)}<ol class="rows plain">${list.map(c => {
       const srcUrl = safeHttpUrl(c.source), licUrl = safeHttpUrl(c.license_url);
       const lic = c.license ? (licUrl ? `<a href="${esc(licUrl)}" target="_blank" rel="noopener">${esc(c.license)}</a>` : esc(c.license)) : '';
@@ -598,7 +549,7 @@ function creditsPage() {
 const morePage = () => `<h1 class="page-title">More</h1><section style="margin-top:20px"><ol class="rows plain">${MORE.map(([p, label, text]) =>
   `<li ${go(p)}><span></span><span>${A(p, label, 't1')}<span class="t2">${text}</span></span><span></span></li>`).join('')}
   <li ${go('credits')}><span></span><span>${A('credits', 'Credits & sources', 't1')}<span class="t2">Data attributions and artist photo licenses</span></span><span></span></li>
-  ${STANDALONE ? '' : '<li><span></span><span><a href="shop-wrapped.html" class="t1">Wrapped roundup</a><span class="t2">Sixteen-card recap story you can save as images</span></span><span>↗</span></li>'}</ol></section>`;
+  </ol></section>`;
 const notFound = () => `<h1 class="page-title">Not in your library</h1><p class="empty">This link doesn’t match anything you’ve played. ${A('', 'Back to Home')}</p>`;
 
 /* ---------- shell ---------- */
@@ -617,18 +568,15 @@ const sectionOf = p => {
   return {artist: 'artists', track: 'tracks', album: 'albums', day: 'calendar', week: 'calendar', month: 'calendar', genre: 'genres', decade: 'genres', place: 'places'}[top] ?? top;
 };
 const navLink = ([p, l]) => `<a href="${href(p)}" data-section="${p}">${l}</a>`;
-document.querySelector('#me').innerHTML = `${esc(L.user || P.user || 'Your stats')} <small>${n(listens.length)} listens since ${dfmt(firstDay, {month: 'short', year: 'numeric'})}</small>`;
-document.querySelector('#nav').innerHTML = NAV.map(navLink).join('') + '<hr>' + MORE.map(navLink).join('')
-  + (STANDALONE ? '' : '<hr><a href="shop-wrapped.html">Wrapped <span>↗</span></a>');
+document.querySelector('#me').innerHTML = `${esc(L.user)} <small>${n(listens.length)} listens since ${dfmt(firstDay, {month: 'short', year: 'numeric'})}</small>`;
+document.querySelector('#nav').innerHTML = NAV.map(navLink).join('') + '<hr>' + MORE.map(navLink).join('');
 document.querySelector('#tabs').innerHTML = [...NAV, ['more', 'More']].map(navLink).join('');
 const updated = new Date(L.generated_at).toLocaleString('en-GB', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'});
-const fromLastfm = L.sources?.lastfm || 0;
 const sourceLinks = `<a href="https://listenbrainz.org/" target="_blank" rel="noopener">ListenBrainz</a>`
-  + (fromLastfm ? ` + <a href="https://www.last.fm/" target="_blank" rel="noopener">Last.fm</a>` : '')
+  + (L.sources.lastfm ? ` + <a href="https://www.last.fm/" target="_blank" rel="noopener">Last.fm</a>` : '')
   + ` · <a href="https://musicbrainz.org/" target="_blank" rel="noopener">MusicBrainz</a>`;
-const creditsLink = (L.portrait_credits || []).length ? `<br>${A('credits', 'Photo credits &amp; licenses')}` : '';
-const oldLink = STANDALONE ? '' : '<br><a href="index.html">Older design experiments</a>';
-document.querySelector('#foot').innerHTML = `Updated ${esc(updated)}.<br>Data: ${sourceLinks}${creditsLink}${oldLink}`;
+const creditsLink = L.portrait_credits.length ? `<br>${A('credits', 'Photo credits &amp; licenses')}` : '';
+document.querySelector('#foot').innerHTML = `Updated ${esc(updated)}.<br>Data: ${sourceLinks}${creditsLink}`;
 const rangeEl = document.querySelector('#range'), q = document.querySelector('#q');
 rangeEl.innerHTML = Object.entries(RANGES).map(([k, r]) => `<button type="button" data-range="${k}">${r.label}</button>`).join('');
 
@@ -643,8 +591,7 @@ function render(keepScroll) {
   const hit = ROUTES.find(([re]) => re.test(p)), y = scrollY;
   view.innerHTML = hit ? hit[1](...p.match(hit[0]).slice(1)) : notFound();
   view.querySelectorAll('.hero-bg[data-bg]').forEach(el => {
-    const u = safeImgUrl(el.dataset.bg);
-    if (u) el.style.backgroundImage = `url("${encodeURI(u).replace(/["\\()]/g, c => '%' + c.charCodeAt(0).toString(16))}")`;
+    el.style.backgroundImage = `url("${encodeURI(el.dataset.bg).replace(/["\\()]/g, c => '%' + c.charCodeAt(0).toString(16))}")`;
   });
   const h1 = view.querySelector('h1')?.textContent;
   document.title = h1 ? `${h1} – listening stats` : 'Listening stats';
@@ -664,8 +611,7 @@ view.addEventListener('click', e => {
   if (hourBtn) { activeHour = activeHour === +hourBtn.dataset.hour ? null : +hourBtn.dataset.hour; render(true); return; }
   const wdBtn = e.target.closest('[data-wd-chart] [data-readout]');
   if (wdBtn) {
-    const out = wdBtn.closest('[data-wd-chart]').querySelector('.chart-readout');
-    if (out) out.textContent = wdBtn.dataset.readout;
+    wdBtn.closest('[data-wd-chart]').querySelector('.chart-readout').textContent = wdBtn.dataset.readout;
     wdBtn.closest('.bars').querySelectorAll('.bar').forEach(b => b.classList.toggle('active', b === wdBtn));
     return;
   }

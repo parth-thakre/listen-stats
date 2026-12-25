@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Last.fm scrobbles that ListenBrainz is missing, shaped like ListenBrainz listens.
 
 Navidrome scrobbles to both services, but some submissions only reached Last.fm.
@@ -21,16 +20,15 @@ cached in .state so a refresh only asks Last.fm for new pages.
 import bisect
 import collections
 import difflib
-import json
 import os
 import re
 import time
 from pathlib import Path
 
 from gen_library import TRACK_SUFFIX, norm
+from state_cache import load_state, save_state
 
 API = 'https://ws.audioscrobbler.com/2.0/'
-USER = os.environ.get('LASTFM_USER') or os.environ.get('LB_USER') or ''
 KEY_FILE = Path.home() / '.config/listen-stats/lastfm.env'
 WINDOW_BEFORE = 120
 WINDOW_AFTER = 660
@@ -51,7 +49,7 @@ def api_key():
     return key
 
 
-def fetch_scrobbles(session, cache_path, user=USER, key=None, now=None):
+def fetch_scrobbles(session, cache_path, user, key=None):
     """All scrobbles as [uts, track, artist, album, track mbid, image], oldest first.
 
     New pages are fetched incrementally; the whole history is re-read once a day so
@@ -60,8 +58,8 @@ def fetch_scrobbles(session, cache_path, user=USER, key=None, now=None):
     key = key or api_key()
     if not key:
         raise RuntimeError('No Last.fm API key')
-    now = now or time.time()
-    cache = json.loads(cache_path.read_text(encoding='utf-8')) if cache_path.is_file() else {}
+    now = time.time()
+    cache = load_state(cache_path)
     full = now - cache.get('scanned_at', 0) > RESCAN or not cache.get('scrobbles')
     since = None if full else cache['scrobbles'][-1][0]
     fresh, page, pages = [], 1, 1
@@ -91,8 +89,7 @@ def fetch_scrobbles(session, cache_path, user=USER, key=None, now=None):
         time.sleep(0.25)
     rows = fresh if full else cache['scrobbles'] + fresh
     rows = sorted({tuple(r[:3]): r for r in rows}.values(), key=lambda r: r[0])
-    cache_path.write_text(json.dumps(dict(scanned_at=now if full else cache['scanned_at'], scrobbles=rows),
-                                     ensure_ascii=False), encoding='utf-8')
+    save_state(cache_path, dict(scanned_at=now if full else cache['scanned_at'], scrobbles=rows))
     return rows
 
 
@@ -174,13 +171,9 @@ def missing(lb_listens, scrobbles):
     return out, counts
 
 
-def lastfm_extras(session, lb_listens, cache_path, user=None):
-    """(missing listens, counts). Without a session, only the cache is used."""
-    if session is None:
-        cache = json.loads(cache_path.read_text(encoding='utf-8')) if cache_path.is_file() else {}
-        scrobbles = cache.get('scrobbles') or []
-    else:
-        scrobbles = fetch_scrobbles(session, cache_path, user=user or USER)
+def lastfm_extras(session, lb_listens, cache_path, user):
+    """(missing listens, counts)."""
+    scrobbles = fetch_scrobbles(session, cache_path, user)
     extra, counts = missing(lb_listens, scrobbles)
     counts['scrobbles'] = len(scrobbles)
     return extra, counts

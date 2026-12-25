@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Build window.LIBRARY: every listen, so the stats app can open any artist, album, track or day.
 
 Listens are grouped by identity rather than by text. Clients submit the same song
@@ -15,19 +14,17 @@ mapping, so grouping by the raw strings splits one album into a dozen. Here:
   style suffixes) when they share an artist or an album.
 
 A listen of the same song less than a minute after its previous one is dropped as a
-double submission. Counts therefore differ slightly from PROFILE, which groups by
-credit line and keeps every row.
+double submission.
 """
 import collections
-import json
 import re
-import sys
 import unicodedata
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
 
-from gen_profile import country, genre_tags, prepare, release_year
+from prepare_listens import country, genre_tags, release_year
 
-ROOT = Path(__file__).resolve().parent
+# Release years are capped at the last listen's year in this zone.
+IST = timezone(timedelta(hours=5, minutes=30))
 DOUBLE = 60
 TRACK_SUFFIX = re.compile(r'\s*(?:[(\[](?:from|feat\.?|ft\.?|featuring)\b[^)\]]*[)\]]|\s-\s(?:from|feat\.?|ft\.?)\s.*)$', re.I)
 GENERIC_ALBUMS = {'greatesthits', 'bestof', 'thebestof', 'hits', 'live', 'singles', 'remixes', 'unplugged',
@@ -134,8 +131,10 @@ def merge_same_titles(rows, records, latest):
 
 
 def build_library(listens, generated_at):
-    latest = listens[-1]['_t'].year
-    known = {norm(name) for l in listens for name, mbid in l['_credit'] if mbid}
+    latest = datetime.fromtimestamp(listens[-1]['listened_at'], IST).year
+    known = {norm(a['artist_credit_name'])
+             for l in listens for a in (l['track_metadata'].get('mbid_mapping') or {}).get('artists') or []
+             if a.get('artist_credit_name') and a.get('artist_mbid')}
     people, songs, records = Groups(), Groups(), Groups()
 
     rows = []
@@ -257,17 +256,15 @@ def build_library(listens, generated_at):
     caa = lambda al: f'https://coverartarchive.org/release/{a_release[al]}/front-250' if al in a_release else None
     album_cover = lambda al: a_cover.get(al) or caa(al)
     genre_ix = {}
-    artists = [None] * len(artist_ix)
-    for i in range(len(artists)):
-        artists[i] = [best(names[i], mapped_names[i]), mbids.get(i), areas.get(i)]
-    tracks = [None] * len(track_ix)
-    for t in range(len(tracks)):
+    artists = [[best(names[i], mapped_names[i]), mbids.get(i), areas.get(i)] for i in range(len(artist_ix))]
+    tracks = []
+    for t in range(len(track_ix)):
         credit = list(best(t_credit[t], t_mapped[t]))
         line = ', '.join(artists[i][0] for i in credit[:3])
         al = track_album.get(t)
-        tracks[t] = [best(t_title[t]), line, credit, t_cover.get(t) or (album_cover(al) if al is not None else None),
-                     t_meta[t]['length'], t_meta[t]['year'],
-                     [genre_ix.setdefault(g, len(genre_ix)) for g in t_meta[t]['genres']]]
+        tracks.append([best(t_title[t]), line, credit, t_cover.get(t) or (album_cover(al) if al is not None else None),
+                       t_meta[t]['length'], t_meta[t]['year'],
+                       [genre_ix.setdefault(g, len(genre_ix)) for g in t_meta[t]['genres']]])
     albums = [[best(a_title[al]), [i for i, _ in a_people[al].most_common(3)], album_cover(al)] for al in range(len(album_ix))]
     return dict(
         generated_at=generated_at,
@@ -279,20 +276,3 @@ def build_library(listens, generated_at):
         sources=dict(listenbrainz=sum(len(r) == 4 for r in out_rows), lastfm=sum(len(r) == 5 for r in out_rows),
                      double_submissions_dropped=doubles),
     )
-
-
-def main():
-    audit_path = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / '.state/latest-listens.json'
-    output_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / 'site'
-    from lb_metadata import load_index
-    report = json.loads(audit_path.read_text(encoding='utf-8'))
-    metadata = {m: (e or {}).get('record') for m, e in load_index().items()}
-    library = build_library(prepare(report, metadata), report['generated_at'])
-    (output_dir / 'library.js').write_text('window.LIBRARY = ' + json.dumps(library, ensure_ascii=False, separators=(',', ':')) + ';\n',
-                                           encoding='utf-8')
-    print('library', len(library['listens']), 'listens;', len(library['tracks']), 'tracks;',
-          len(library['albums']), 'albums;', len(library['artists']), 'artists')
-
-
-if __name__ == '__main__':
-    main()
